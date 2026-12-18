@@ -237,6 +237,16 @@ class Enemy:
             self.platform.right - self.rect.width - margin,
         )
 
+    def pause_timer(self, now):
+        self._pause_started_at = now
+
+    def resume_timer(self, pause_duration):
+        if hasattr(self, "_pause_started_at"):
+            del self._pause_started_at
+        self.squashed_at += pause_duration
+        self.last_idle_time += pause_duration
+        self.idle_started_at += pause_duration
+
     def load_sprite_frames(self):
         sprite_path = Path(__file__).resolve().parent / "sprite" / "sprite_goblin.png"
         sheet = pygame.image.load(sprite_path).convert_alpha()

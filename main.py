@@ -30,7 +30,7 @@ if sys.platform == "win32":
     os.environ.setdefault("SDL_HINT_WINDOWS_DPI_SCALING", "1")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except (AttributeError, OSError, ctypes.WinError):
+    except (AttributeError, OSError):
         try:
             ctypes.windll.user32.SetProcessDPIAware()
         except (AttributeError, OSError):
@@ -53,11 +53,18 @@ def load_settings():
     try:
         with settings_path.open("r", encoding="utf-8") as settings_file:
             data = json.load(settings_file)
-        resolution = tuple(data.get("resolution", [960, 540]))
+        if not isinstance(data, dict):
+            return {"resolution": [960, 540]}
+        resolution_value = data.get("resolution", [960, 540])
+        if not isinstance(resolution_value, list) or len(resolution_value) != 2:
+            return {"resolution": [960, 540]}
+        if not all(isinstance(value, int) for value in resolution_value):
+            return {"resolution": [960, 540]}
+        resolution = tuple(resolution_value)
         if resolution not in RESOLUTIONS:
             resolution = (960, 540)
         return {"resolution": list(resolution)}
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return {"resolution": [960, 540]}
 
 
@@ -72,25 +79,29 @@ clock = pygame.time.Clock()
 
 def present_screen():
     window_width, window_height = window.get_size()
+    if window_width <= 0 or window_height <= 0:
+        return
 
-    scale_x = window_width / WIDTH
-    scale_y = window_height / HEIGHT
-    exact_integer_scale = (
-        scale_x == scale_y
-        and scale_x.is_integer()
-    )
+    scale = min(window_width / WIDTH, window_height / HEIGHT)
+    rendered_width = max(1, round(WIDTH * scale))
+    rendered_height = max(1, round(HEIGHT * scale))
+    offset_x = (window_width - rendered_width) // 2
+    offset_y = (window_height - rendered_height) // 2
+
+    exact_integer_scale = scale >= 1 and scale.is_integer()
 
     if exact_integer_scale:
         scaled = pygame.transform.scale(
             screen,
-            (window_width, window_height),
+            (rendered_width, rendered_height),
         )
     else:
         scaled = pygame.transform.smoothscale(
             screen,
-            (window_width, window_height),
+            (rendered_width, rendered_height),
         )
-    window.blit(scaled, (0, 0))
+    window.fill((0, 0, 0))
+    window.blit(scaled, (offset_x, offset_y))
     pygame.display.flip()
 font = pygame.font.SysFont("arial", 26, bold=True)
 small_font = pygame.font.SysFont("arial", 18, bold=True)
@@ -227,8 +238,18 @@ def load_best_times():
     try:
         with stats_path.open("r", encoding="utf-8") as stats_file:
             data = json.load(stats_file)
-        return {str(level): float(seconds) for level, seconds in data.items()}
-    except (OSError, json.JSONDecodeError, ValueError):
+        if not isinstance(data, dict):
+            return {}
+        bests = {}
+        for level, seconds in data.items():
+            try:
+                value = float(seconds)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value >= 0:
+                bests[str(level)] = value
+        return bests
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return {}
 
 
@@ -252,6 +273,31 @@ def format_time(seconds):
 paused = False
 menu_mode = "main"
 menu_selected = 0
+pause_started_at = 0.0
+
+
+def set_pause_state(next_paused):
+    global paused, pause_started_at
+    global level_start_time, stomp_ready_at, death_started_at
+
+    if next_paused == paused:
+        return
+
+    now = time.perf_counter()
+    if next_paused:
+        paused = True
+        pause_started_at = now
+        for enemy in enemies:
+            enemy.pause_timer(now)
+    else:
+        paused = False
+        pause_duration = now - pause_started_at
+        level_start_time += pause_duration
+        stomp_ready_at += pause_duration
+        if death_screen:
+            death_started_at += pause_duration
+        for enemy in enemies:
+            enemy.resume_timer(pause_duration)
 
 
 def save_settings():
@@ -304,7 +350,10 @@ def draw_pause_menu():
 def start_death_screen():
     global death_screen, death_started_at, death_level_percent
     global deaths, level_deaths
-    
+
+    if death_screen or level_completed or won:
+        return
+
     deaths += 1
     level_deaths += 1
     start_x = level_data.start[0]
@@ -317,6 +366,7 @@ def start_death_screen():
 def restart_level_after_death():
     global platforms, coins, enemies, world_width, goal
     global collected, level_elapsed, level_start_time, stomp_ready_at
+    global death_screen, level_completed
     _, level_objects = load_cached_level(current_level)
     platforms, coins, enemies, world_width, goal = level_objects
     player.start_x, player.start_y = level_data.start
@@ -325,6 +375,8 @@ def restart_level_after_death():
     level_elapsed = 0.0
     level_start_time = time.perf_counter()
     stomp_ready_at = time.perf_counter()
+    death_screen = False
+    level_completed = False
 
 
 def stomp_ready():
@@ -343,7 +395,7 @@ def get_stomp_remaining():
 def load_current_level(level_number):
     global current_level, level_data, platforms, coins, enemies
     global world_width, goal, collected, level_deaths
-    global level_start_time, level_elapsed, level_completed, stomp_ready_at
+    global level_start_time, level_elapsed, level_completed, stomp_ready_at, death_screen
     show_loading_screen(level_number)
     current_level = level_number
     level_data, level_objects = load_cached_level(level_number)
@@ -355,13 +407,16 @@ def load_current_level(level_number):
     level_elapsed = 0.0
     level_start_time = time.perf_counter()
     level_completed = False
+    death_screen = False
     stomp_ready_at = time.perf_counter()
 
 
 def reset_game():
-    global deaths, won, stomp_ready_at
+    global deaths, won, stomp_ready_at, death_screen, level_completed
     deaths = 0
     won = False
+    death_screen = False
+    level_completed = False
     load_current_level(1)
 
 
@@ -375,8 +430,17 @@ while running:
             running = False
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and paused:
             window_width, window_height = window.get_size()
-            mouse_x = event.pos[0] * WIDTH // window_width
-            mouse_y = event.pos[1] * HEIGHT // window_height
+            if window_width <= 0 or window_height <= 0:
+                continue
+            scale = min(window_width / WIDTH, window_height / HEIGHT)
+            rendered_width = max(1, round(WIDTH * scale))
+            rendered_height = max(1, round(HEIGHT * scale))
+            offset_x = (window_width - rendered_width) // 2
+            offset_y = (window_height - rendered_height) // 2
+            mouse_x = round((event.pos[0] - offset_x) * WIDTH / rendered_width)
+            mouse_y = round((event.pos[1] - offset_y) * HEIGHT / rendered_height)
+            if not pygame.Rect(offset_x, offset_y, rendered_width, rendered_height).collidepoint(event.pos):
+                continue
             labels_count = 3 if menu_mode == "main" else 5
             for index in range(labels_count):
                 label_rect = pygame.Rect(WIDTH // 2 - 130, 205 + index * 38, 260, 34)
@@ -384,7 +448,7 @@ while running:
                     menu_selected = index
                     if menu_mode == "main":
                         if index == 0:
-                            paused = False
+                            set_pause_state(False)
                         elif index == 1:
                             menu_mode = "options"
                             menu_selected = next(
@@ -405,7 +469,7 @@ while running:
                     menu_mode = "main"
                     menu_selected = 0
                 else:
-                    paused = not paused
+                    set_pause_state(not paused)
                     menu_mode = "main"
                     menu_selected = 0
             elif paused:
@@ -417,7 +481,7 @@ while running:
                 elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
                     if menu_mode == "main":
                         if menu_selected == 0:
-                            paused = False
+                            set_pause_state(False)
                         elif menu_selected == 1:
                             menu_mode = "options"
                             menu_selected = next(
@@ -433,11 +497,16 @@ while running:
                         else:
                             menu_mode = "main"
                             menu_selected = 0
-            elif event.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w) and not death_screen:
+            elif (
+                event.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w)
+                and not death_screen
+                and not level_completed
+                and not won
+            ):
                 player.jump()
-            if event.key == pygame.K_r:
+            if event.key == pygame.K_r and not paused:
                 reset_game()
-            if event.key in (pygame.K_RETURN, pygame.K_RIGHT) and level_completed:
+            if event.key in (pygame.K_RETURN, pygame.K_RIGHT) and level_completed and not paused:
                 if current_level < 5:
                     load_current_level(current_level + 1)
                 else:
@@ -470,6 +539,7 @@ while running:
                     player.rect.bottom = enemy_hitbox.top - 1
                 elif not enemy.is_squashed:
                     start_death_screen()
+                    break
 
         remaining_coins = []
         for coin in coins:
@@ -479,10 +549,10 @@ while running:
                 remaining_coins.append(coin)
         coins[:] = remaining_coins
 
-        if player.rect.top > HEIGHT + 100:
+        if not death_screen and player.rect.top > HEIGHT + 100:
             start_death_screen()
 
-        if player.rect.colliderect(goal):
+        if not death_screen and player.rect.colliderect(goal):
             level_elapsed = time.perf_counter() - level_start_time
             level_completed = True
             completed_elapsed = level_elapsed
@@ -520,37 +590,42 @@ while running:
 
     player.draw(screen, camera_x)
 
-    pygame.draw.rect(screen, (20, 40, 70), (18, 15, 380, 52), border_radius=12)
-    difficulty = (current_level - 1) * 5
+    hud_font = pygame.font.SysFont("arial", 22, bold=True)
+    hud_small_font = pygame.font.SysFont("arial", 16, bold=True)
+
+    hud_box = pygame.Rect(18, 15, 450, 68)
+    pygame.draw.rect(screen, (20, 40, 70), hud_box, border_radius=12)
+    pygame.draw.rect(screen, (60, 95, 145), hud_box, 2, border_radius=12)
     best = best_times.get(str(current_level))
     best_text = format_time(best) if best is not None else "--:--.--"
-    coin_text = small_font.render(
+    coin_text = hud_font.render(
         f"Livello {current_level}/5 - {level_data.name}",
         True,
         GOLD,
     )
-    stats_text = small_font.render(
-        f"Tempo: {format_time(level_elapsed)}  Morti: {level_deaths}  Migliore: {best_text}",
+    stats_text = hud_small_font.render(
+        f"Tempo {format_time(level_elapsed)}   Morti {level_deaths}   Migliore {best_text}",
         True,
         WHITE,
     )
-    screen.blit(coin_text, (32, 22))
-    screen.blit(stats_text, (32, 45))
+    screen.blit(coin_text, (32, 23))
+    screen.blit(stats_text, (32, 52))
 
     stomp_remaining = get_stomp_remaining()
     stomp_ready_now = stomp_remaining <= 0
-    stomp_box = pygame.Rect(WIDTH - 190, 15, 172, 52)
+    stomp_box = pygame.Rect(WIDTH - 190, 15, 172, 68)
     box_color = (55, 155, 95) if stomp_ready_now else (145, 70, 70)
     pygame.draw.rect(screen, box_color, stomp_box, border_radius=10)
     pygame.draw.rect(screen, WHITE, stomp_box, 2, border_radius=10)
-    stomp_title = small_font.render("STOMP", True, WHITE)
+    stomp_title = hud_font.render("STOMP", True, WHITE)
     if stomp_ready_now:
-        stomp_status = small_font.render("PRONTO", True, WHITE)
+        stomp_status = hud_small_font.render("PRONTO", True, WHITE)
     else:
-        stomp_status = small_font.render(f"{stomp_remaining:.1f}s", True, WHITE)
-    screen.blit(stomp_title, (stomp_box.x + 12, stomp_box.y + 7))
-    screen.blit(stomp_status, (stomp_box.right - stomp_status.get_width() - 12,
-                               stomp_box.y + 7))
+        stomp_status = hud_small_font.render(f"{stomp_remaining:.1f}s", True, WHITE)
+    screen.blit(stomp_title, (stomp_box.centerx - stomp_title.get_width() // 2,
+                              stomp_box.y + 10))
+    screen.blit(stomp_status, (stomp_box.centerx - stomp_status.get_width() // 2,
+                               stomp_box.y + 40))
 
     if death_screen:
         overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
