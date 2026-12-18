@@ -215,6 +215,8 @@ completed_new_best = False
 death_screen = False
 death_started_at = 0.0
 death_level_percent = 0
+stomp_cooldown = 10.0
+stomp_ready_at = time.perf_counter()
 
 stats_path = Path(__file__).resolve().parent / "best_times.json"
 
@@ -302,6 +304,7 @@ def draw_pause_menu():
 def start_death_screen():
     global death_screen, death_started_at, death_level_percent
     global deaths, level_deaths
+    
     deaths += 1
     level_deaths += 1
     start_x = level_data.start[0]
@@ -313,7 +316,7 @@ def start_death_screen():
 
 def restart_level_after_death():
     global platforms, coins, enemies, world_width, goal
-    global collected, level_elapsed, level_start_time
+    global collected, level_elapsed, level_start_time, stomp_ready_at
     _, level_objects = load_cached_level(current_level)
     platforms, coins, enemies, world_width, goal = level_objects
     player.start_x, player.start_y = level_data.start
@@ -321,12 +324,26 @@ def restart_level_after_death():
     collected = 0
     level_elapsed = 0.0
     level_start_time = time.perf_counter()
+    stomp_ready_at = time.perf_counter()
+
+
+def stomp_ready():
+    return time.perf_counter() >= stomp_ready_at
+
+
+def start_stomp_cooldown():
+    global stomp_ready_at
+    stomp_ready_at = time.perf_counter() + stomp_cooldown
+
+
+def get_stomp_remaining():
+    return max(0.0, stomp_ready_at - time.perf_counter())
 
 
 def load_current_level(level_number):
     global current_level, level_data, platforms, coins, enemies
     global world_width, goal, collected, level_deaths
-    global level_start_time, level_elapsed, level_completed
+    global level_start_time, level_elapsed, level_completed, stomp_ready_at
     show_loading_screen(level_number)
     current_level = level_number
     level_data, level_objects = load_cached_level(level_number)
@@ -338,10 +355,11 @@ def load_current_level(level_number):
     level_elapsed = 0.0
     level_start_time = time.perf_counter()
     level_completed = False
+    stomp_ready_at = time.perf_counter()
 
 
 def reset_game():
-    global deaths, won
+    global deaths, won, stomp_ready_at
     deaths = 0
     won = False
     load_current_level(1)
@@ -369,7 +387,11 @@ while running:
                             paused = False
                         elif index == 1:
                             menu_mode = "options"
-                            menu_selected = RESOLUTIONS.index(window_size) if window_size in RESOLUTIONS else 0
+                            menu_selected = next(
+                                (resolution_index for resolution_index, resolution in enumerate(RESOLUTIONS)
+                                 if resolution == window_size),
+                                0,
+                            )
                         else:
                             running = False
                     elif index < len(RESOLUTIONS):
@@ -398,7 +420,11 @@ while running:
                             paused = False
                         elif menu_selected == 1:
                             menu_mode = "options"
-                            menu_selected = RESOLUTIONS.index(window_size) if window_size in RESOLUTIONS else 0
+                            menu_selected = next(
+                                (resolution_index for resolution_index, resolution in enumerate(RESOLUTIONS)
+                                 if resolution == window_size),
+                                0,
+                            )
                         elif menu_selected == 2:
                             running = False
                     else:
@@ -437,8 +463,9 @@ while running:
                     previous_player_bottom <= enemy_hitbox.top + 8
                     and player.vy >= 0
                 )
-                if came_from_above and not enemy.is_squashed:
+                if came_from_above and not enemy.is_squashed and stomp_ready():
                     enemy.stomp()
+                    start_stomp_cooldown()
                     player.vy = -9.0
                     player.rect.bottom = enemy_hitbox.top - 1
                 elif not enemy.is_squashed:
@@ -509,6 +536,21 @@ while running:
     )
     screen.blit(coin_text, (32, 22))
     screen.blit(stats_text, (32, 45))
+
+    stomp_remaining = get_stomp_remaining()
+    stomp_ready_now = stomp_remaining <= 0
+    stomp_box = pygame.Rect(WIDTH - 190, 15, 172, 52)
+    box_color = (55, 155, 95) if stomp_ready_now else (145, 70, 70)
+    pygame.draw.rect(screen, box_color, stomp_box, border_radius=10)
+    pygame.draw.rect(screen, WHITE, stomp_box, 2, border_radius=10)
+    stomp_title = small_font.render("STOMP", True, WHITE)
+    if stomp_ready_now:
+        stomp_status = small_font.render("PRONTO", True, WHITE)
+    else:
+        stomp_status = small_font.render(f"{stomp_remaining:.1f}s", True, WHITE)
+    screen.blit(stomp_title, (stomp_box.x + 12, stomp_box.y + 7))
+    screen.blit(stomp_status, (stomp_box.right - stomp_status.get_width() - 12,
+                               stomp_box.y + 7))
 
     if death_screen:
         overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)

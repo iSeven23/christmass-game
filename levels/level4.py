@@ -1,3 +1,4 @@
+from pygame import Rect
 from levels.base import LevelData
 
 
@@ -26,5 +27,5 @@ DATA = LevelData(
         (2110, 378, 2100, 2230), (2530, 348, 2520, 2640),
         (3070, 458, 3060, 3240), (3680, 458, 3670, 3950),
     ],
-    goal=(3880, 390, 55, 100),
+    goal=Rect(3880, 390, 55, 100),
 )
