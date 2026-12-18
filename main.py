@@ -27,7 +27,7 @@ from levels import load_level
 
 if sys.platform == "win32":
     os.environ.setdefault("SDL_HINT_WINDOWS_DPI_AWARENESS", "permonitorv2")
-    os.environ.setdefault("SDL_HINT_WINDOWS_DPI_SCALING", "1")
+    os.environ.setdefault("SDL_HINT_WINDOWS_DPI_SCALING", "0")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except (AttributeError, OSError):
@@ -58,7 +58,7 @@ def load_settings():
         resolution_value = data.get("resolution", [960, 540])
         if not isinstance(resolution_value, list) or len(resolution_value) != 2:
             return {"resolution": [960, 540]}
-        if not all(isinstance(value, int) for value in resolution_value):
+        if not all(isinstance(value, int) and not isinstance(value, bool) for value in resolution_value):
             return {"resolution": [960, 540]}
         resolution = tuple(resolution_value)
         if resolution not in RESOLUTIONS:
@@ -68,29 +68,186 @@ def load_settings():
         return {"resolution": [960, 540]}
 
 
-settings = load_settings()
-window_size = tuple(settings["resolution"])
+class _WinRect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
 
-screen = pygame.Surface((WIDTH, HEIGHT))
-window = pygame.display.set_mode(window_size, pygame.RESIZABLE)
-pygame.display.set_caption(TITLE)
-clock = pygame.time.Clock()
+
+class _WinMonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", _WinRect),
+        ("rcWork", _WinRect),
+        ("dwFlags", ctypes.c_ulong),
+    ]
 
 
-def present_screen():
-    window_width, window_height = window.get_size()
-    if window_width <= 0 or window_height <= 0:
+def get_window_hwnd():
+    if sys.platform != "win32":
+        return None
+    try:
+        return pygame.display.get_wm_info().get("window")
+    except pygame.error:
+        return None
+
+
+def get_monitor_rects(hwnd=None):
+    if sys.platform != "win32":
+        desktop_sizes = pygame.display.get_desktop_sizes()
+        if desktop_sizes:
+            width, height = desktop_sizes[0]
+            rect = (0, 0, width, height)
+            return rect, rect
+        return None, None
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WinMonitorInfo)]
+        user32.GetMonitorInfoW.restype = ctypes.c_int
+
+        hmonitor = user32.MonitorFromWindow(hwnd, 2 if hwnd else 1)
+        if hmonitor:
+            info = _WinMonitorInfo()
+            info.cbSize = ctypes.sizeof(_WinMonitorInfo)
+            if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+                mon = (
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom,
+                )
+                work = (
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
+                )
+                return mon, work
+
+        work_area = _WinRect()
+        if user32.SystemParametersInfoW(48, 0, ctypes.byref(work_area), 0):
+            work = (work_area.left, work_area.top, work_area.right, work_area.bottom)
+            desktop_sizes = pygame.display.get_desktop_sizes()
+            if desktop_sizes:
+                mon = (0, 0, desktop_sizes[0][0], desktop_sizes[0][1])
+            else:
+                mon = work
+            return mon, work
+    except (AttributeError, OSError):
+        pass
+    return None, None
+
+
+def center_window(borderless=False):
+    if sys.platform != "win32":
         return
+    try:
+        hwnd = get_window_hwnd()
+        if not hwnd:
+            return
+        mon_rect, work_rect = get_monitor_rects(hwnd)
+        if mon_rect is None or work_rect is None:
+            return
 
+        user32 = ctypes.windll.user32
+        user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WinRect)]
+        user32.GetWindowRect.restype = ctypes.c_int
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = ctypes.c_int
+
+        win_rect = _WinRect()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
+            return
+        outer_width = win_rect.right - win_rect.left
+        outer_height = win_rect.bottom - win_rect.top
+
+        bounds = mon_rect if borderless else work_rect
+        area_left, area_top, area_right, area_bottom = bounds
+        area_width = area_right - area_left
+        area_height = area_bottom - area_top
+
+        x = area_left + (area_width - outer_width) // 2
+        y = area_top + (area_height - outer_height) // 2
+        x = max(area_left, x)
+        y = max(area_top, y)
+
+        user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0001 | 0x0004)
+    except (AttributeError, OSError):
+        pass
+
+
+def apply_window_resolution(resolution):
+    global window
+    hwnd = get_window_hwnd()
+    mon_rect, work_rect = get_monitor_rects(hwnd)
+
+    borderless = False
+    target_size = resolution
+    if mon_rect is not None and work_rect is not None:
+        mon_width = mon_rect[2] - mon_rect[0]
+        mon_height = mon_rect[3] - mon_rect[1]
+        work_width = work_rect[2] - work_rect[0]
+        work_height = work_rect[3] - work_rect[1]
+        if resolution[0] >= work_width or resolution[1] >= work_height:
+            borderless = True
+            target_size = (min(resolution[0], mon_width), min(resolution[1], mon_height))
+
+    flags = pygame.NOFRAME if borderless else pygame.RESIZABLE
+    window = pygame.display.set_mode(target_size, flags)
+    pygame.display.set_caption(TITLE)
+    pygame.event.pump()
+    center_window(borderless=borderless)
+    return window
+
+
+def get_viewport(window_width, window_height):
+    if window_width <= 0 or window_height <= 0:
+        return None
     scale = min(window_width / WIDTH, window_height / HEIGHT)
     rendered_width = max(1, round(WIDTH * scale))
     rendered_height = max(1, round(HEIGHT * scale))
     offset_x = (window_width - rendered_width) // 2
     offset_y = (window_height - rendered_height) // 2
+    int_scale = round(scale)
+    exact_integer_scale = (
+        int_scale >= 1
+        and rendered_width == WIDTH * int_scale
+        and rendered_height == HEIGHT * int_scale
+    )
+    return rendered_width, rendered_height, offset_x, offset_y, exact_integer_scale
 
-    exact_integer_scale = scale >= 1 and scale.is_integer()
 
-    if exact_integer_scale:
+settings = load_settings()
+window_size = tuple(settings["resolution"])
+
+screen = pygame.Surface((WIDTH, HEIGHT))
+window = apply_window_resolution(window_size)
+clock = pygame.time.Clock()
+
+
+def present_screen():
+    window_width, window_height = window.get_size()
+    viewport = get_viewport(window_width, window_height)
+    if viewport is None:
+        return
+    rendered_width, rendered_height, offset_x, offset_y, exact_integer_scale = viewport
+
+    if rendered_width == WIDTH and rendered_height == HEIGHT:
+        scaled = screen
+    elif exact_integer_scale:
         scaled = pygame.transform.scale(
             screen,
             (rendered_width, rendered_height),
@@ -309,10 +466,10 @@ def save_settings():
 
 
 def set_window_resolution(resolution):
-    global window, window_size
+    global window_size
     window_size = resolution
     settings["resolution"] = list(resolution)
-    window = pygame.display.set_mode(resolution, pygame.RESIZABLE)
+    apply_window_resolution(resolution)
     save_settings()
 
 
@@ -430,17 +587,14 @@ while running:
             running = False
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and paused:
             window_width, window_height = window.get_size()
-            if window_width <= 0 or window_height <= 0:
+            viewport = get_viewport(window_width, window_height)
+            if viewport is None:
                 continue
-            scale = min(window_width / WIDTH, window_height / HEIGHT)
-            rendered_width = max(1, round(WIDTH * scale))
-            rendered_height = max(1, round(HEIGHT * scale))
-            offset_x = (window_width - rendered_width) // 2
-            offset_y = (window_height - rendered_height) // 2
-            mouse_x = round((event.pos[0] - offset_x) * WIDTH / rendered_width)
-            mouse_y = round((event.pos[1] - offset_y) * HEIGHT / rendered_height)
+            rendered_width, rendered_height, offset_x, offset_y, _ = viewport
             if not pygame.Rect(offset_x, offset_y, rendered_width, rendered_height).collidepoint(event.pos):
                 continue
+            mouse_x = round((event.pos[0] - offset_x) * WIDTH / rendered_width)
+            mouse_y = round((event.pos[1] - offset_y) * HEIGHT / rendered_height)
             labels_count = 3 if menu_mode == "main" else 5
             for index in range(labels_count):
                 label_rect = pygame.Rect(WIDTH // 2 - 130, 205 + index * 38, 260, 34)
