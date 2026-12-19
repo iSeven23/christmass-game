@@ -21,8 +21,9 @@ from config import (
     WHITE,
     WIDTH,
 )
-from entities import Player
+from entities import MovingPlatform, Player
 from levels import load_level
+from powerups import PowerupState, draw_powerup
 
 
 if sys.platform == "win32":
@@ -314,6 +315,8 @@ def draw_coin(rect, camera_x, tick):
     )
 
 
+
+
 def spawn_snow():
     return [
         (
@@ -365,6 +368,8 @@ def show_loading_screen(level_number):
 
 
 snow = spawn_snow()
+dev_mode = False
+dev_combo_pressed = False
 current_level = 1
 show_loading_screen(current_level)
 level_data, level_objects = load_cached_level(current_level)
@@ -385,6 +390,8 @@ death_started_at = 0.0
 death_level_percent = 0
 stomp_cooldown = 10.0
 stomp_ready_at = time.perf_counter()
+powerup_state = PowerupState()
+powerup_state.reset()
 
 stats_path = Path(__file__).resolve().parent / "best_times.json"
 
@@ -451,6 +458,7 @@ def set_pause_state(next_paused):
         pause_duration = now - pause_started_at
         level_start_time += pause_duration
         stomp_ready_at += pause_duration
+        powerup_state.pause(pause_duration)
         if death_screen:
             death_started_at += pause_duration
         for enemy in enemies:
@@ -532,6 +540,11 @@ def restart_level_after_death():
     level_elapsed = 0.0
     level_start_time = time.perf_counter()
     stomp_ready_at = time.perf_counter()
+    player.deactivate_giant()
+    player.deactivate_mini()
+    player.super_star_until = 0.0
+    player.mini_until = 0.0
+    powerup_state.reset()
     death_screen = False
     level_completed = False
 
@@ -566,6 +579,11 @@ def load_current_level(level_number):
     level_completed = False
     death_screen = False
     stomp_ready_at = time.perf_counter()
+    player.deactivate_giant()
+    player.deactivate_mini()
+    player.super_star_until = 0.0
+    player.mini_until = 0.0
+    powerup_state.reset()
 
 
 def reset_game():
@@ -581,6 +599,14 @@ running = True
 while running:
     dt = clock.tick(FPS) / (1000 / 60)
     dt = max(0.5, min(dt, 1.5))
+    held_keys = pygame.key.get_pressed()
+    dev_combo_active = (
+        (held_keys[pygame.K_LSHIFT] or held_keys[pygame.K_RSHIFT])
+        and held_keys[pygame.K_e]
+        and held_keys[pygame.K_r]
+    )
+    if not dev_combo_active:
+        dev_combo_pressed = False
 
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
@@ -618,6 +644,25 @@ while running:
                         menu_mode = "main"
                         menu_selected = 0
         if event.type == pygame.KEYDOWN:
+            held_keys = pygame.key.get_pressed()
+            dev_combo_active = (
+                (held_keys[pygame.K_LSHIFT] or held_keys[pygame.K_RSHIFT])
+                and held_keys[pygame.K_e]
+                and held_keys[pygame.K_r]
+            )
+            if dev_combo_active and not dev_combo_pressed:
+                dev_mode = not dev_mode
+                dev_combo_pressed = True
+            if dev_mode and event.key == pygame.K_F1:
+                powerup_state.activate(player, "giant")
+            elif dev_mode and event.key == pygame.K_F2:
+                powerup_state.activate(player, "star")
+            elif dev_mode and event.key == pygame.K_F3:
+                powerup_state.activate(player, "mini")
+            elif dev_mode and event.key == pygame.K_F5:
+                player.fly_mode = not player.fly_mode
+                player.vy = 0
+
             if event.key == pygame.K_ESCAPE:
                 if menu_mode == "options" and paused:
                     menu_mode = "main"
@@ -656,9 +701,16 @@ while running:
                 and not death_screen
                 and not level_completed
                 and not won
+                and not player.fly_mode
             ):
                 player.jump()
-            if event.key == pygame.K_r and not paused:
+            held_keys = pygame.key.get_pressed()
+            dev_combo_active = (
+                (held_keys[pygame.K_LSHIFT] or held_keys[pygame.K_RSHIFT])
+                and held_keys[pygame.K_e]
+                and held_keys[pygame.K_r]
+            )
+            if event.key == pygame.K_r and not paused and not dev_combo_active:
                 reset_game()
             if event.key in (pygame.K_RETURN, pygame.K_RIGHT) and level_completed and not paused:
                 if current_level < 5:
@@ -676,22 +728,61 @@ while running:
     elif not won and not level_completed:
         level_elapsed = time.perf_counter() - level_start_time
         previous_player_bottom = player.rect.bottom
+
+        now = time.perf_counter()
+        player_view = max(
+            0,
+            min(player.rect.centerx - WIDTH // 2, world_width - WIDTH),
+        )
+        powerup_state.update(
+            player,
+            platforms,
+            player_view,
+            world_width,
+            WIDTH,
+            HEIGHT,
+            now,
+        )
+
+        remaining_powerups = []
+        for powerup in powerup_state.visible:
+            if player.rect.colliderect(powerup):
+                powerup_state.activate(player, powerup.kind, now)
+            else:
+                remaining_powerups.append(powerup)
+        powerup_state.visible[:] = remaining_powerups
+
+        for platform in platforms:
+            if isinstance(platform, MovingPlatform):
+                platform.update_platform(dt)
+            if isinstance(platform, MovingPlatform) and player.on_ground:
+                if (
+                    abs(player.rect.bottom - platform.top) <= 8
+                    and player.rect.right > platform.left
+                    and player.rect.left < platform.right
+                ):
+                    player.rect.x += platform.dx
+
         player.update(platforms, dt)
 
         for enemy in enemies:
             enemy.update(dt)
             if player.get_hitbox().colliderect(enemy.get_hitbox()):
                 enemy_hitbox = enemy.get_hitbox()
+                giant_active = powerup_state.is_giant_active(now)
+                star_active = powerup_state.is_star_active(now)
                 came_from_above = (
                     previous_player_bottom <= enemy_hitbox.top + 8
                     and player.vy >= 0
                 )
-                if came_from_above and not enemy.is_squashed and stomp_ready():
+                if giant_active and not enemy.is_squashed:
+                    enemy.stomp()
+                elif came_from_above and not enemy.is_squashed and stomp_ready():
                     enemy.stomp()
                     start_stomp_cooldown()
                     player.vy = -9.0
                     player.rect.bottom = enemy_hitbox.top - 1
-                elif not enemy.is_squashed:
+                elif not enemy.is_squashed and not dev_mode and not star_active:
                     start_death_screen()
                     break
 
@@ -703,7 +794,11 @@ while running:
                 remaining_coins.append(coin)
         coins[:] = remaining_coins
 
-        if not death_screen and player.rect.top > HEIGHT + 100:
+        if (
+            not death_screen
+            and player.rect.top > HEIGHT + 100
+            and not powerup_state.is_star_active(now)
+        ):
             start_death_screen()
 
         if not death_screen and player.rect.colliderect(goal):
@@ -733,6 +828,9 @@ while running:
 
     for coin in coins:
         draw_coin(coin, camera_x, tick)
+
+    for powerup in powerup_state.visible:
+        draw_powerup(screen, powerup, camera_x, tick, WHITE)
 
     for enemy in enemies:
         enemy.draw(screen, camera_x)
@@ -764,6 +862,56 @@ while running:
     )
     screen.blit(coin_text, (32, 23))
     screen.blit(stats_text, (32, 52))
+    now = time.perf_counter()
+    giant_remaining = max(0.0, powerup_state.giant_until - now)
+    star_remaining = max(0.0, powerup_state.star_until - now)
+    mini_remaining = max(0.0, powerup_state.mini_until - now)
+    active_powerup = None
+    active_remaining = 0.0
+    if giant_remaining > 0:
+        active_powerup = "GIGANTE"
+        active_remaining = giant_remaining
+    elif star_remaining > 0:
+        active_powerup = "SUPER-STAR"
+        active_remaining = star_remaining
+    elif mini_remaining > 0:
+        active_powerup = "MINI-BABBONATALE"
+        active_remaining = mini_remaining
+    if active_powerup:
+        powerup_text = hud_small_font.render(
+            f"{active_powerup} {active_remaining:.1f}s",
+            True,
+            (255, 210, 235) if active_powerup == "GIGANTE"
+            else (255, 248, 180) if active_powerup == "SUPER-STAR"
+            else (210, 235, 255),
+        )
+        powerup_box = pygame.Rect(WIDTH - 190, 91, 172, 32)
+        pygame.draw.rect(screen, (125, 45, 95), powerup_box, border_radius=8)
+        pygame.draw.rect(screen, (255, 210, 235), powerup_box, 2, border_radius=8)
+        screen.blit(
+            powerup_text,
+            (powerup_box.centerx - powerup_text.get_width() // 2,
+             powerup_box.centery - powerup_text.get_height() // 2),
+        )
+    if dev_mode:
+        dev_text = hud_small_font.render("DEV MODE: GOBLIN INVULNERABILI", True, GOLD)
+        dev_box = pygame.Rect(WIDTH // 2 - dev_text.get_width() // 2 - 10, 15,
+                              dev_text.get_width() + 20, 32)
+        pygame.draw.rect(screen, (70, 60, 20), dev_box, border_radius=8)
+        pygame.draw.rect(screen, GOLD, dev_box, 2, border_radius=8)
+        screen.blit(dev_text, (dev_box.centerx - dev_text.get_width() // 2,
+                               dev_box.centery - dev_text.get_height() // 2))
+        dev_keys_text = hud_small_font.render(
+            f"F1 Gigante  F2 Star  F3 Mini  F5 Fly {'ON' if player.fly_mode else 'OFF'}",
+            True,
+            GOLD,
+        )
+        dev_keys_box = pygame.Rect(WIDTH // 2 - dev_keys_text.get_width() // 2 - 10, 55,
+                                   dev_keys_text.get_width() + 20, 28)
+        pygame.draw.rect(screen, (70, 60, 20), dev_keys_box, border_radius=8)
+        pygame.draw.rect(screen, GOLD, dev_keys_box, 2, border_radius=8)
+        screen.blit(dev_keys_text, (dev_keys_box.centerx - dev_keys_text.get_width() // 2,
+                                    dev_keys_box.centery - dev_keys_text.get_height() // 2))
 
     stomp_remaining = get_stomp_remaining()
     stomp_ready_now = stomp_remaining <= 0

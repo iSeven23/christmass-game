@@ -7,14 +7,46 @@ from pathlib import Path
 from config import DARK_GREEN, GRAVITY, GREEN, WHITE
 
 
+class MovingPlatform(pygame.Rect):
+    def __init__(self, x, y, width, height, left_bound, right_bound, speed=1.5):
+        super().__init__(x, y, width, height)
+        self.left_bound = left_bound
+        self.right_bound = right_bound
+        self.speed = speed
+        self.direction = 1
+        self.dx = 0
+
+    def update_platform(self, dt=1.0):
+        previous_x = self.x
+        movement = round(self.speed * self.direction * dt)
+        self.x += movement
+
+        if self.left < self.left_bound:
+            self.left = self.left_bound
+            self.direction = 1
+        elif self.right > self.right_bound:
+            self.right = self.right_bound
+            self.direction = -1
+
+        self.dx = self.x - previous_x
+
+
 class Player:
     _frame_cache = None
 
     def __init__(self, x, y):
         self.start_x = x
         self.start_y = y
+        self.base_width = 28
+        self.base_height = 36
         self.width = 28
         self.height = 36
+        self.giant_scale = 1
+        self.mini_scale = 1
+        self.super_star_until = 0.0
+        self.mini_until = 0.0
+        self.fly_mode = False
+        self.coyote_frames = 0
         self.animation_tick = 0
         if Player._frame_cache is None:
             Player._frame_cache = self.load_sprite_frames()
@@ -22,6 +54,14 @@ class Player:
         self.reset()
 
     def reset(self):
+        self.giant_scale = 1
+        self.mini_scale = 1
+        self.super_star_until = 0.0
+        self.mini_until = 0.0
+        self.fly_mode = False
+        self.coyote_frames = 0
+        self.width = self.base_width
+        self.height = self.base_height
         self.rect = pygame.Rect(self.start_x, self.start_y, self.width, self.height)
         self.vx = 0
         self.vy = 0
@@ -36,6 +76,62 @@ class Player:
             self.width - 6,
             self.height - 4,
         )
+
+    def activate_giant(self):
+        if self.giant_scale == 4:
+            return
+        center_x = self.rect.centerx
+        bottom = self.rect.bottom
+        self.giant_scale = 4
+        self.width = self.base_width * 4
+        self.height = self.base_height * 4
+        self.rect.size = (self.width, self.height)
+        self.rect.centerx = center_x
+        self.rect.bottom = bottom
+
+    def deactivate_giant(self):
+        if self.giant_scale == 1:
+            return
+        center_x = self.rect.centerx
+        bottom = self.rect.bottom
+        self.giant_scale = 1
+        self.width = self.base_width
+        self.height = self.base_height
+        self.rect.size = (self.width, self.height)
+        self.rect.centerx = center_x
+        self.rect.bottom = bottom
+
+    def activate_mini(self):
+        if self.mini_scale == 2:
+            return
+        center_x = self.rect.centerx
+        bottom = self.rect.bottom
+        self.mini_scale = 2
+        self.width = max(14, self.base_width // 2)
+        self.height = max(18, self.base_height // 2)
+        self.rect.size = (self.width, self.height)
+        self.rect.centerx = center_x
+        self.rect.bottom = bottom
+
+    def deactivate_mini(self):
+        if self.mini_scale == 1:
+            return
+        center_x = self.rect.centerx
+        bottom = self.rect.bottom
+        self.mini_scale = 1
+        self.width = self.base_width
+        self.height = self.base_height
+        self.rect.size = (self.width, self.height)
+        self.rect.centerx = center_x
+        self.rect.bottom = bottom
+
+    def activate_super_star(self, until):
+        self.super_star_until = until
+
+    def is_super_star_active(self, now=None):
+        if now is None:
+            now = time.perf_counter()
+        return now < self.super_star_until
 
     def load_sprite_frames(self):
         sprite_path = Path(__file__).resolve().parent / "sprite" / "sprite.png"
@@ -124,14 +220,30 @@ class Player:
         move = (keys[pygame.K_RIGHT] or keys[pygame.K_d]) - (
             keys[pygame.K_LEFT] or keys[pygame.K_a]
         )
+        vertical_move = (
+            keys[pygame.K_DOWN] or keys[pygame.K_s]
+        ) - (
+            keys[pygame.K_UP] or keys[pygame.K_w]
+        )
 
-        target_vx = move * 5.0
+        now = time.perf_counter()
+        speed_multiplier = 1.5 if now < self.super_star_until else 1.0
+        target_vx = move * 5.0 * speed_multiplier
         acceleration = 0.55 if self.on_ground else 0.32
         self.vx += (target_vx - self.vx) * acceleration
         if move:
             self.facing = move
 
-        self.vy = min(self.vy + GRAVITY * dt, 14)
+        if self.fly_mode:
+            self.vy = vertical_move * 6.0
+            self.on_ground = False
+            self.rect.x += round(self.vx * dt)
+            self.rect.y += round(self.vy * dt)
+            self.coyote_frames = 0
+            return
+        else:
+            gravity_multiplier = 0.75 if now < self.mini_until else 1.0
+            self.vy = min(self.vy + GRAVITY * gravity_multiplier * dt, 14)
 
         hitbox = self.get_hitbox()
         hitbox.x += round(self.vx * dt)
@@ -157,18 +269,38 @@ class Player:
                     hitbox.top = platform.bottom
                     self.vy = 0
         self.rect.y = hitbox.y - 2
+        if self.fly_mode:
+            self.coyote_frames = 0
+        elif self.on_ground:
+            self.coyote_frames = 6
+        else:
+            self.coyote_frames = max(0, self.coyote_frames - 1)
 
     def jump(self):
-        if self.on_ground:
-            self.vy = -12.5
+        if self.fly_mode:
+            return
+        if self.on_ground or self.coyote_frames > 0:
+            mini_jump = time.perf_counter() < self.mini_until
+            self.vy = -15.0 if mini_jump else -12.5
             self.on_ground = False
+            self.coyote_frames = 0
 
     def draw(self, surface, camera_x):
         x = self.rect.x - camera_x
         y = self.rect.y
+        if self.is_super_star_active():
+            center = (x + self.width // 2, y + self.height // 2)
+            pulse = int(abs(time.perf_counter() * 4 % 2 - 1) * 6)
+            radius = max(self.width, self.height) // 2 + 16 + pulse
+            pygame.draw.circle(surface, (255, 195, 45), center, radius, 6)
+            pygame.draw.circle(surface, (255, 235, 135), center, radius - 5, 3)
         frame = self.get_frame()
         if self.facing < 0:
             frame = pygame.transform.flip(frame, True, False)
+        if self.giant_scale != 1:
+            frame = pygame.transform.smoothscale(frame, (self.width, self.height))
+        elif self.mini_scale != 1:
+            frame = pygame.transform.smoothscale(frame, (self.width, self.height))
         surface.blit(
             frame,
             (
