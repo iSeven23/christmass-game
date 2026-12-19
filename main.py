@@ -24,7 +24,6 @@ from config import (
 from entities import MovingPlatform, Player
 from levels import load_level
 from powerups import PowerupState, draw_powerup
-from audio import ChristmasAudio
 
 
 if sys.platform == "win32":
@@ -44,10 +43,6 @@ try:
     mixer_available = True
 except pygame.error:
     mixer_available = False
-
-christmas_audio = ChristmasAudio() if mixer_available else None
-if christmas_audio is not None:
-    christmas_audio.start()
 
 RESOLUTIONS = [
     (960, 540),
@@ -461,14 +456,12 @@ def set_pause_state(next_paused):
     if next_paused:
         paused = True
         pause_started_at = now
-        if christmas_audio is not None:
-            christmas_audio.set_paused(True)
+        
         for enemy in enemies:
             enemy.pause_timer(now)
     else:
         paused = False
-        if christmas_audio is not None:
-            christmas_audio.set_paused(False)
+        
         pause_duration = now - pause_started_at
         level_start_time += pause_duration
         stomp_ready_at += pause_duration
@@ -624,8 +617,7 @@ while running:
 
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
-            if christmas_audio is not None and christmas_audio.channel is not None:
-                christmas_audio.channel.stop()
+
             running = False
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and paused:
             window_width, window_height = window.get_size()
